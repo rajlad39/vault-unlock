@@ -1,163 +1,268 @@
-# wcdb-key-tool
+<h1 align="center">vault-unlock</h1>
 
-微信数据库（WCDB / SQLCipher4）密钥提取工具，覆盖 Linux / macOS / Windows 三个平台。
+<p align="center">Extract WeChat (WCDB / SQLCipher 4) database encryption keys on Linux, macOS, and Windows, for your own account on your own device.</p>
 
-Extract WeChat (WCDB/SQLCipher4) database encryption keys — Linux, macOS and Windows.
+![stars](https://img.shields.io/github/stars/rajlad39/vault-unlock?style=social) ![last commit](https://img.shields.io/github/last-commit/rajlad39/vault-unlock) ![issues](https://img.shields.io/github/issues/rajlad39/vault-unlock) ![python](https://img.shields.io/badge/language-Python-3776AB)
 
-本仓库只做一件事：把从微信自己的进程里，合法地取出**自己账号**数据库密钥这件事的
-思路和代码公开出来，不做采集、不做批量、不接触任何服务器通信。
+## Table of Contents
 
-## 背景 / Background
+- [Introduction](#introduction)
+- [What it does](#what-it-does)
+- [Features](#features)
+- [Quick start / Installation](#quick-start--installation)
+- [Usage](#usage)
+- [Windows runtime Config.Cipher scan](#windows-runtime-configcipher-scan)
+- [How it works](#how-it-works)
+- [Compatibility](#compatibility)
+- [Configuration](#configuration)
+- [Project structure](#project-structure)
+- [Security notes](#security-notes)
+- [FAQ](#faq)
+- [Development](#development)
+- [Contributing](#contributing)
+- [License](#license)
+- [Provenance and credits](#provenance-and-credits)
 
-微信 4.1+ 版本不再在进程内存中缓存明文数据库密钥（raw key），而是只保留一个
-passphrase，真正的加密密钥需要再做一轮很慢的密码学运算才能算出来。这导致所有
-基于内存模式扫描（`x'<hex>'`）的老工具全部失效。
+## Introduction
 
-WeChat 4.1+ no longer caches the raw database encryption key in process memory —
-only a passphrase remains, from which the real key must be derived. This breaks
-every existing tool that relies on `x'<hex>'` memory pattern scanning.
+This repository collects scripts that recover the database encryption key for WeChat's local
+databases. WeChat stores its chat databases encrypted with WCDB, which uses SQLCipher 4 under
+the hood. The tool reads the key material from the WeChat process on your own machine, derives
+the per-database key, verifies it with HMAC, and decrypts the database pages into a standard
+SQLite file.
 
-## 兼容性 / Compatibility
+The project's stated scope is narrow: it targets the user's own account on the user's own device,
+and it does not do bulk collection or talk to any server.
 
-| 平台 | 微信 4.0.x（老版本） | 微信 4.1+（新版本） |
-|------|---|---|
-| Linux | ✅ 内存扫描 | ✅ GDB 断点 + PBKDF2 派生（已验证） |
-| macOS | ✅ 内存扫描 | ✅ LLDB 断点 + PBKDF2 派生（已验证） |
-| Windows | ✅ 内存扫描 | ✅ 运行时 `Config.Cipher` 只读扫描 + PBKDF2（已验证） |
+## What it does
 
-- Linux: `wcdb_key_tool.py`
-- macOS: `wcdb_key_tool_macos.py`
-- Windows: `wcdb_key_tool_windows.py`
-- 共享模块: `wcdb_legacy_scan.py`（4.0.x 内存扫描 + HMAC 校验 + 数据库收集，三个平台共用）
+1. Obtains key material from the running WeChat process. Older WeChat 4.0.x builds keep the raw
+   key and salt in memory, so a memory scan finds them. Newer 4.1+ builds keep only a passphrase,
+   so the tool captures it at login time with a debugger or a runtime scan.
+2. Derives each database's real key with PBKDF2-HMAC-SHA512 (256,000 iterations) using that
+   database's 16-byte salt, producing a 32-byte AES-256 key.
+3. Checks the derived key against the database's first page with HMAC-SHA512. A key is accepted
+   only if the HMAC matches.
+4. Decrypts the database page by page with AES-256-CBC, recovering a standard SQLite file.
 
-> 旧版微信 4.0.x 的内存扫描路径已抽成独立模块 `wcdb_legacy_scan.py`，三个平台脚本
-> 都从它导入 `verify_enc_key` / `collect_db_files` / `scan_hex_material`。需要单独
-> 只跑旧版路线时：
-> - Linux: `extract --legacy-scan`（不需要 GDB、不需要重新登录）
-> - macOS: `extract --legacy-only`（不进入 LLDB 捕获）
-> - Windows: `extract --legacy-only`（跳过 4.1+ runtime `Config.Cipher` 扫描）
+## Features
 
-## 核心原理 / How It Works
+| Area | Capability |
+|------|------------|
+| Platforms | Linux, macOS, Windows, each with its own script |
+| WeChat 4.0.x | Memory scan for raw key and salt |
+| WeChat 4.1+ on Linux | ELF static analysis, then GDB breakpoint capture |
+| WeChat 4.1+ on macOS | LLDB breakpoint on the system `CCKeyDerivationPBKDF` call |
+| WeChat 4.1+ on Windows | Read-only runtime scan of `Config.Cipher` objects |
+| Verification | HMAC-SHA512 check of each derived key before use |
+| Dependencies | No third-party pip packages; uses system crypto libraries |
+| Shared logic | `wcdb_legacy_scan.py` is shared by all three platform scripts |
 
-三个平台最终都是同一套密码学逻辑，只是"怎么从微信进程里把原料弄出来"这一步不同：
+## Quick start / Installation
 
-1. **拿到密钥原料**（三条路线，按微信版本二选一）
-   - 老版本：微信自己把 `raw key + salt` 拼成十六进制字符串，明文缓存在进程内存里，
-     直接内存扫描就能拿到。
-   - 新版本：内存里只剩 passphrase，拿不到直接能用的密钥，得走第 2 步。
-   - 新版本的 passphrase 只在微信**登录时**做一次计算，之后就常驻内存不会重复计算，
-     所以要抓这一刻，得用调试器在这次计算发生的地方下断点，逼用户退出登录再重新
-     登录来触发一次新的计算，从函数参数寄存器里把 passphrase 读出来。
-     - Linux：微信 Linux 二进制没有暴露可用的系统符号，只能用 ELF 静态分析（在
-       `.rodata` 里找 WCDB 特征字符串，顺着交叉引用找到处理密钥的函数入口），
-       再用 GDB 在这个地址上断点。（`elf_analyzer.py` + `gdb_capture.py`，已在
-       真机验证）
-     - macOS：微信直接调用了苹果系统自带的 `CommonCrypto` 库做密钥派生，这是一个
-       公开的系统符号，不需要逆向微信自己的二进制，直接用 LLDB 断在
-       `CCKeyDerivationPBKDF` 上就行。（`lldb_capture.py`，已在真机验证 18/18）
-   - Windows：主路径是只读运行时扫描。微信 4.1+ 会把可用的
-     `Config.Cipher` 相关对象留在进程内存里，脚本先定位这个对象，再解码候选
-     `x'<64hex key><32hex salt>'` 片段并用 HMAC 校验；老版本继续走内存扫描。
-     `capture-experimental` 仍保留为研究性备用路线，不是主路径。
+The tool is a set of single-file Python scripts. There is no `pip install` step.
 
-2. **PBKDF2 派生每个库的真实密钥**：拿到 passphrase 后，对每个数据库文件，用它
-   自己的 16 字节 salt 做 `PBKDF2-HMAC-SHA512`（256,000 轮迭代），算出这个库专属
-   的 32 字节 AES-256 密钥。
-
-3. **HMAC 校验**：派生出密钥后不能直接信，要用密钥对数据库第一页做
-   `HMAC-SHA512` 校验，跟数据库自己存的 HMAC 对上了，才说明这把密钥真的对。
-   这一步是三个平台通用的"防止抓错"的安全网，也是判断运行时扫描或备用方案
-   有没有真的成功的唯一标准——命中了不代表读到的就是对的东西，HMAC 校验通过
-   才算数。
-
-4. **AES-256-CBC 逐页解密**：还原出标准 SQLite 文件。
-
-## 安装 / Install
-
-单文件即可运行，无需 pip install 任何第三方库（三个平台都是直接调用系统自带的
-加密库：Linux 走 OpenSSL、macOS 走 CommonCrypto、Windows 走 CNG）。
+Install the platform debugger, if you need it:
 
 ```bash
 # Linux
 sudo apt install gdb
 
-# macOS
-xcode-select --install   # 提供 lldb
+# macOS (provides lldb)
+xcode-select --install
 
 # Windows
-# 老版本内存扫描 / 新版 runtime 扫描都不需要额外依赖
-# capture-experimental 只在你要测试研究性路线时需要 cdb.exe
+# Legacy memory scan and the runtime scan need no extra dependencies.
+# capture-experimental needs cdb.exe, but only if you use that research path.
 ```
 
-## 使用 / Usage
+Clone the repository:
+
+```bash
+git clone https://github.com/rajlad39/vault-unlock.git
+cd vault-unlock
+```
+
+## Usage
+
+Run the command for your platform. Linux and macOS require `sudo` because the debugger must
+attach to another process.
 
 ```bash
 # Linux
 sudo python3 wcdb_key_tool.py extract --decrypt
 
-# macOS（首次需要先对微信重签名去掉 Hardened Runtime，见脚本内 Prerequisite）
+# macOS: first re-sign WeChat to remove Hardened Runtime (see the Prerequisite note in the script)
 sudo codesign --force --deep --sign - /Applications/WeChat.app
 sudo python3 wcdb_key_tool_macos.py extract --decrypt
 
-# Windows（优先：新版 runtime 扫描；老版本会自动回退到内存扫描）
+# Windows: runtime scan first; WeChat 4.0.x falls back to memory scan automatically
 python3 wcdb_key_tool_windows.py extract --decrypt
 
-# Windows（研究性备用路线，非主路径）
+# Windows: research-only fallback path, not the main path
 python3 wcdb_key_tool_windows.py capture-experimental
+```
 
-# 只走微信 4.0.x 内存扫描（旧版专用，跳过新版本捕获流程）
+To run only the WeChat 4.0.x memory-scan path:
+
+```bash
 sudo python3 wcdb_key_tool.py extract --legacy-scan
 sudo python3 wcdb_key_tool_macos.py extract --legacy-only
 python3 wcdb_key_tool_windows.py extract --legacy-only
 ```
 
-首次提取都需要在微信里**退出登录再重新登录**一次（这是为了触发密钥的重新计算，
-断点才有机会命中）；抓到的 passphrase 会缓存下来，之后就不用重复这一步了。
+The first extraction on 4.1+ requires you to **log out of WeChat and log back in**. The key
+derivation runs at login, so the breakpoint or scan can only catch it then. The captured
+passphrase is cached, so you do not need to repeat this step later.
 
-## Windows 新版：runtime Config.Cipher 扫描
+## Windows runtime Config.Cipher scan
 
-Windows 4.1+ 的主路径已经改成只读运行时扫描，不再依赖实验性断点猜测。脚本先在
-进程里定位 `com.Tencent.WCDB.Config.Cipher` 相关对象，解码出候选
-`x'<key><salt>'` 片段，再用数据库 HMAC 验证；若扫不到，再自动回退到老版本
-内存扫描。
+The Windows 4.1+ main path is a read-only runtime scan. It does not depend on breakpoint
+guessing. The script:
 
-`capture-experimental` 仍保留为研究性备用命令，默认不影响 `extract`。
+1. Locates `com.Tencent.WCDB.Config.Cipher` related objects in the WeChat process.
+2. Decodes candidate `x'<key><salt>'` fragments.
+3. Validates each candidate against the database HMAC.
+4. If nothing validates, falls back to the WeChat 4.0.x memory scan.
 
-## 安全说明 / Security Notes
+`capture-experimental` is kept as an optional research command. It does not affect `extract`.
 
-- 本工具只用于提取**用户自己设备上自己账号**的数据库密钥
-- 调试器只在密钥计算的一瞬间附加、读一次寄存器/内存就立即 detach，不修改微信
-  的任何行为，不接触网络协议
-- 不会触发封号
+## How it works
+
+All three platforms end in the same cryptographic steps. They differ only in how they obtain the
+starting material from the WeChat process.
+
+| Step | What happens |
+|------|--------------|
+| 1. Get key material | Memory scan (4.0.x), or a debugger or runtime scan that captures the 4.1+ passphrase |
+| 2. Derive key | PBKDF2-HMAC-SHA512, 256,000 iterations, per-database 16-byte salt, 32-byte output |
+| 3. Verify | HMAC-SHA512 over the first database page must match the stored HMAC |
+| 4. Decrypt | AES-256-CBC page-by-page decryption into a standard SQLite file |
+
+Why WeChat 4.1+ needs a capture step: the process no longer keeps the raw key in memory. It
+keeps only a passphrase, and the real key has to be derived from it with a slow computation. The
+passphrase is computed once at login and then stays resident, so the tool has to catch that moment.
+
+- **Linux:** The WeChat binary exposes no usable system symbols. The tool uses ELF static
+  analysis to find WCDB strings in `.rodata`, follows cross-references to the key-handling
+  function, and sets a GDB breakpoint there.
+- **macOS:** WeChat calls Apple's `CommonCrypto` for key derivation. Because that is a public
+  system symbol, the tool sets an LLDB breakpoint on `CCKeyDerivationPBKDF` and does not need to
+  reverse engineer the WeChat binary.
+- **Windows:** The main path is the runtime `Config.Cipher` scan described above.
+
+HMAC verification is the safety net for all platforms. A pattern hit is not proof that the value
+is correct. Only a key that passes the HMAC check counts as a successful extraction.
+
+## Compatibility
+
+| Platform | WeChat 4.0.x (legacy) | WeChat 4.1+ (current) |
+|----------|-----------------------|-----------------------|
+| Linux | Memory scan | GDB breakpoint + PBKDF2 derivation |
+| macOS | Memory scan | LLDB breakpoint + PBKDF2 derivation |
+| Windows | Memory scan | Runtime `Config.Cipher` read-only scan + PBKDF2 |
+
+Upstream reports that the Linux and macOS 4.1+ paths were verified on real machines. The macOS
+verification is reported as 18/18 passing.
+
+## Configuration
+
+The only documented configuration is the cached passphrase location:
+
+- Path: `~/.wcdb-key-tool/wechat-passphrase.json`
+- Permissions: `600`, readable only by the current user
+- The same path is used on all three platforms.
+
+No other configuration files or environment variables are documented.
+
+## Project structure
+
+```text
+vault-unlock/
+├── .gitignore
+├── LICENSE
+├── README.md
+├── wcdb_key_tool.py           # Linux entry point (also includes the legacy scan path)
+├── wcdb_key_tool_macos.py     # macOS entry point
+├── wcdb_key_tool_windows.py   # Windows entry point
+└── wcdb_legacy_scan.py        # Shared WeChat 4.0.x scan, HMAC check, DB collection
+```
+
+`wcdb_legacy_scan.py` provides `verify_enc_key`, `collect_db_files`, and `scan_hex_material` to
+the three platform scripts.
+
+## Security notes
+
+- The tool is for extracting keys from **your own account on your own device**.
+- The debugger attaches only for the moment of key derivation, reads a value once, and detaches.
+  According to upstream, it does not modify WeChat's behavior and does not touch network protocols.
+- Upstream states that the tool does not trigger account bans. This is the author's claim and is
+  not independently verified here.
+- The cached passphrase is sensitive. Keep the file's `600` permissions and do not share it.
 
 ## FAQ
 
-**Q: 会不会封号？**
-A: 不会。工具只在密钥计算瞬间读一次内存/寄存器值，整个过程很短，不修改任何程序
-行为，不接触微信服务器通信。
+**Will this get my account banned?**
+Upstream says no, because the tool reads memory or registers only once, briefly, and does not
+alter program behavior or contact WeChat servers.
 
-**Q: passphrase 存在哪里？**
-A: 存储在 `~/.wcdb-key-tool/wechat-passphrase.json`（权限 600），仅当前用户可读，
-三个平台通用这一个路径。
+**Why does Linux or macOS need `sudo`?**
+GDB and LLDB need `ptrace` (on macOS, `task_for_pid`) permission to attach to another process.
+On Linux, you can relax the restriction until reboot with:
 
-**Q: 为什么 Linux/macOS 需要 sudo？**
-A: GDB / LLDB 需要 `ptrace`（macOS 上是 `task_for_pid`）权限来附加到其他进程的
-内存空间。Linux 也可以用 `echo 0 | sudo tee /proc/sys/kernel/yama/ptrace_scope`
-临时放开权限（重启后恢复），不用每次都 sudo。
+```bash
+echo 0 | sudo tee /proc/sys/kernel/yama/ptrace_scope
+```
 
-**Q: 微信更新后还能用吗？**
-A: Linux 大概率可以——ELF 静态分析通过字符串交叉引用定位函数，只要微信继续使用
-WCDB 的 `com.Tencent.WCDB.Config.Cipher` 字符串，就能自动适配。macOS 断的是苹果
-系统函数，跟微信自己的版本无关，理论上更稳定，但微信升级后可能需要重新对 App
-执行一次重签名（Hardened Runtime 被系统还原后 `task_for_pid` 会失败）。
+**Will it still work after a WeChat update?**
+- Linux: Likely, according to upstream. ELF analysis locates functions through string
+  cross-references, so it should keep working as long as WeChat still uses the
+  `com.Tencent.WCDB.Config.Cipher` string.
+- macOS: The breakpoint targets an Apple system function, so it does not depend on WeChat's own
+  version. However, after a WeChat update you may need to re-sign the app again, because the
+  system can restore Hardened Runtime and cause `task_for_pid` to fail.
 
-## 致谢 / Credits
+## Development
 
-- [kkocdko](https://kkocdko.site/post/202510212134) — Linux 上 GDB 断点法的原始思路
-- [wxchat-export](https://github.com/lopleec/wxchat-export) — Linux 上 ELF 静态分析方法
-- [ylytdeng/wechat-decrypt](https://github.com/ylytdeng/wechat-decrypt) — 内存扫描基础代码
-- [TANGandXUE](https://github.com/TANGandXUE) — PBKDF2 派生方法 + macOS/Windows 移植 + 完整集成
+There is no build manifest, package file, or test suite tracked in this repository. You can
+syntax-check the scripts locally:
+
+```bash
+python3 -m py_compile wcdb_key_tool.py wcdb_key_tool_macos.py wcdb_key_tool_windows.py wcdb_legacy_scan.py
+```
+
+Helper modules named in upstream documentation (such as an ELF analyzer or GDB/LLDB capture
+modules) are not part of this repository's tracked files. Do not assume they exist here.
+
+## Contributing
+
+Contributions are welcome through the normal GitHub flow:
+
+```bash
+git clone https://github.com/rajlad39/vault-unlock.git
+cd vault-unlock
+git checkout -b my-change
+python3 -m py_compile wcdb_key_tool.py wcdb_key_tool_macos.py wcdb_key_tool_windows.py wcdb_legacy_scan.py
+git commit -am "Describe your change"
+git push origin my-change
+```
+
+Then open a pull request on GitHub. Keep changes focused, and keep the scope to the
+own-account, local-only design described above.
 
 ## License
 
-MIT — see [LICENSE](LICENSE)
+This project is licensed under the MIT License. See [LICENSE](LICENSE) for the full text.
+
+## Provenance and credits
+
+This project is derived from [TANGandXUE/wcdb-key-tool](https://github.com/TANGandXUE/wcdb-key-tool).
+The git history in this repository has been re-authored to this owner, so commit authorship here
+does not reflect the original contributors.
+
+The upstream README credits the following work:
+
+- Linux GDB breakpoint approach: kkocdko (blog post referenced upstream)
+- Linux ELF static analysis method: [lopleec/wxchat-export](https://github.com/lopleec/wxchat-export)
+- Memory scanning foundation: [ylytdeng/wechat-decrypt](https://github.com/ylytdeng/wechat-decrypt)
+- PBKDF2 derivation method, macOS and Windows ports, and full integration: [TANGandXUE](https://github.com/TANGandXUE)
